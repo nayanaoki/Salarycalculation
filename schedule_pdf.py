@@ -14,8 +14,6 @@ PDF の文字を行ごとに読むと、サービス内容や備考の折り返�
 """
 import re
 
-import pypdf
-
 import payroll_calc as calc
 
 _DATE = re.compile(r"^(\d{1,2})月(\d{1,2})日\s*[（(]([月火水木金土日])[）)]")
@@ -129,86 +127,61 @@ def _start_year(period_text):
     return None, None
 
 
-def read(path):
-    """PDF を読み、dict(person, office, period_text, rows) を返す。
-
-    rows は payroll_calc の8列（日付は 'YYYY-MM-DD'）。
-    """
-    try:
-        reader = pypdf.PdfReader(path)
-    except Exception as ex:  # 壊れたファイル・PDF 以外
-        raise ScheduleError(f"PDF を開けませんでした: {ex}") from ex
-
-    person = office = period_text = ""
+def _page_rows(frags, b, top):
+    """1ページ分の訪問（生の行 dict の並び）を取り出す。"""
     rows = []
-    kaigo = False
-    for page in reader.pages:
-        frags = _fragments(page)
-        if not frags:
+    anchors = []
+    for x, y, t in frags:
+        if x < b["time"] and _DATE.match(t) and (top is None or y < top - 3):
+            anchors.append([y, t, {"time": [], "dur": [], "user": [],
+                                   "service": [], "note": []}])
+    if not anchors:
+        return rows
+    ys = sorted(a[0] for a in anchors)
+    gap = min((ys[i + 1] - ys[i] for i in range(len(ys) - 1)), default=27.0)
+    lowest = ys[0] - gap / 2
+
+    for x, y, t in frags:
+        if top is not None and y >= top - 3:
             continue
-        kaigo = kaigo or _is_kaigo_sheet(frags)
-        p, o, per = _header_info(frags)
-        person = person or p
-        office = office or o
-        period_text = period_text or per
-        b, top = _bounds(frags)
-
-        # 1) 日付の文字がある高さ = 1訪問
-        anchors = []
-        for x, y, t in frags:
-            if x < b["time"] and _DATE.match(t) and (top is None or y < top - 3):
-                anchors.append([y, t, {"time": [], "dur": [], "user": [],
-                                       "service": [], "note": []}])
-        if not anchors:
+        if y < lowest:
+            continue                    # 表の下（「★は同行を…」・ページ番号）
+        col = _column(x, b)
+        if col == "date":
             continue
-        ys = sorted(a[0] for a in anchors)
-        gap = min((ys[i + 1] - ys[i] for i in range(len(ys) - 1)), default=27.0)
-        lowest = ys[0] - gap / 2
+        a = min(anchors, key=lambda a: abs(a[0] - y))
+        if abs(a[0] - y) > gap / 2 + 1:
+            continue
+        a[2][col].append((-y, x, t))
 
-        # 2) 表の中の文字を、いちばん近い訪問の該当列へ入れる
-        for x, y, t in frags:
-            if top is not None and y >= top - 3:
-                continue
-            if y < lowest:
-                continue                    # 表の下（「★は同行を…」・ページ番号）
-            col = _column(x, b)
-            if col == "date":
-                continue
-            a = min(anchors, key=lambda a: abs(a[0] - y))
-            if abs(a[0] - y) > gap / 2 + 1:
-                continue
-            a[2][col].append((-y, x, t))
+    for y, date_text, cols in sorted(anchors, key=lambda a: -a[0]):
+        def joined(col, sep=""):
+            return sep.join(t for _ny, _x, t in sorted(cols[col]))
+        times = [hm for _ny, _x, t in sorted(cols["time"], key=lambda v: v[1])
+                 for hm in _TIME.findall(t)]
+        m = _DATE.match(date_text)
+        rows.append({
+            "month": int(m.group(1)), "day": int(m.group(2)), "dow": m.group(3),
+            "start": times[0] if times else "",
+            "end": times[1] if len(times) > 1 else "",
+            "dur": joined("dur"),
+            "user": re.sub(r"様$", "", joined("user", " ")).strip(),
+            "service": joined("service"),
+            "note": joined("note"),
+        })
+    return rows
 
-        for y, date_text, cols in sorted(anchors, key=lambda a: -a[0]):
-            def joined(col, sep=""):
-                return sep.join(t for _ny, _x, t in sorted(cols[col]))
-            times = [hm for _ny, _x, t in sorted(cols["time"], key=lambda v: v[1])
-                     for hm in _TIME.findall(t)]
-            m = _DATE.match(date_text)
-            rows.append({
-                "month": int(m.group(1)), "day": int(m.group(2)), "dow": m.group(3),
-                "start": times[0] if times else "",
-                "end": times[1] if len(times) > 1 else "",
-                "dur": joined("dur"),
-                "user": re.sub(r"様$", "", joined("user", " ")).strip(),
-                "service": joined("service"),
-                "note": joined("note"),
-            })
 
-    if not rows:
-        raise ScheduleError("訪問の明細が見つかりませんでした。"
-                            "「職員別スケジュール表(実績)」または"
-                            "「ヘルパー別シフト表（実績）」のPDFか確認してください。")
-
-    # 3) 年を付ける。対象期間の開始年から、月が戻ったら翌年とみなす。
+def _finalize_rows(raw_rows, period_text, kaigo):
+    """生の行（月日のみ）に年を付け、職種に合わせた8列へ整える。"""
     year, start_month = _start_year(period_text)
     if year is None:
         import datetime
         year = datetime.date.today().year
-        start_month = rows[0]["month"]
+        start_month = raw_rows[0]["month"]
     out = []
     cur_year, prev_month = year, start_month
-    for r in rows:
+    for r in raw_rows:
         if r["month"] < prev_month:
             cur_year += 1
         prev_month = r["month"]
@@ -222,5 +195,67 @@ def read(path):
             g, h = r["service"], r["note"]
         out.append(calc.clean_row((date, r["dow"], r["start"], r["end"], r["dur"],
                                    r["user"], g, h)))
-    return {"person": person, "office": office, "period_text": period_text,
-            "rows": out, "kind": "kaigo" if kaigo else "nursing"}
+    return out
+
+
+def read_people(path):
+    """PDF を読み、職員ごとに分けて [dict(person, office, period_text, rows, kind)] を返す。
+
+    1つの PDF に複数人分が入っていても（ページごと・節ごとに職員名が切り替わる）、
+    職員名で束ねて1人ずつの実績にする。職員名の見出しが無いページは、直前の
+    職員の続きとして扱う。
+    """
+    import pypdf
+    try:
+        reader = pypdf.PdfReader(path)
+    except Exception as ex:  # 壊れたファイル・PDF 以外
+        raise ScheduleError(f"PDF を開けませんでした: {ex}") from ex
+
+    office = period_text = ""
+    kaigo = False
+    order = []                 # 職員名の出てきた順
+    buckets = {}               # 職員名 → 生の行の並び
+    cur_person = None
+    for page in reader.pages:
+        frags = _fragments(page)
+        if not frags:
+            continue
+        kaigo = kaigo or _is_kaigo_sheet(frags)
+        p, o, per = _header_info(frags)
+        office = office or o
+        period_text = period_text or per
+        if p:
+            cur_person = p
+        key = cur_person or ""
+        if key not in buckets:
+            buckets[key] = []
+            order.append(key)
+        b, top = _bounds(frags)
+        buckets[key].extend(_page_rows(frags, b, top))
+
+    people = []
+    for name in order:
+        raw = buckets.get(name) or []
+        if not raw:
+            continue
+        people.append({
+            "person": name,
+            "office": office,
+            "period_text": period_text,
+            "rows": _finalize_rows(raw, period_text, kaigo),
+            "kind": "kaigo" if kaigo else "nursing",
+        })
+
+    if not people:
+        raise ScheduleError("訪問の明細が見つかりませんでした。"
+                            "「職員別スケジュール表(実績)」または"
+                            "「ヘルパー別シフト表（実績）」のPDFか確認してください。")
+    return people
+
+
+def read(path):
+    """PDF を読み、先頭1人分の dict(person, office, period_text, rows, kind) を返す。
+
+    （複数人を分けて読みたいときは read_people を使う。）
+    """
+    return read_people(path)[0]

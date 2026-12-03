@@ -47,6 +47,7 @@ _RATE_KEY = {"rate_training": "training", "rate_living": "living", "rate_body": 
              "rate_kaizen_living": "kaizen_living", "rate_kaizen_body": "kaizen_body",
              "rate_visit": "visit", "rate_kaizen": "kaizen"}
 UNSET = "（選んでください）"
+PATTERN_STD = "（標準）"       # 給与パターン未割り当て＝その他項目設定の標準単価
 
 
 def parse_int(s, default=0):
@@ -303,18 +304,14 @@ class App(tk.Tk):
             "（空白の有無は問いません）。一致すると、登録した職種の計算のきまりと、"
             "資格に応じた資格手当が自動で適用されます。").pack(anchor="w", fill="x")
 
-        cols = ("id", "mgmt_no", "name", "job", "qualification")
-        heads = {"id": "ID", "mgmt_no": "管理番号", "name": "氏名", "job": "職種",
-                 "qualification": "資格"}
-        widths = {"id": 56, "mgmt_no": 120, "name": 200, "job": 110,
-                  "qualification": 140}
-        box, tv = theme.scrolled_tree(t, cols, height=10)
-        theme.setup_tree(tv, numeric=("id",), center=("job", "qualification"),
-                         widths=widths, heads=heads, stretch="name")
-        box.pack(fill="both", expand=True, pady=(12, 0))
-        tv.bind("<<TreeviewSelect>>", self._emp_on_select)
-        self.emp_tree = tv
-        self._sortable(tv, numeric_cols=("id",))
+        # 従業員は所属ごとのタブで分ける（下の内側ノートブック）
+        holder = ttk.Frame(t, style="Page.TFrame")
+        holder.pack(fill="both", expand=True, pady=(12, 0))
+        self.emp_nb = ttk.Notebook(holder, style="Person.TNotebook")
+        self.emp_nb.pack(fill="both", expand=True)
+        self.emp_trees = {}      # 所属 → Treeview
+        self.emp_tree = None     # いま選択操作の対象になっているツリー
+        self._emp_tab_frames = []
 
         card, form = theme.card(t)
         card.pack(fill="x", pady=(12, 0))
@@ -330,12 +327,23 @@ class App(tk.Tk):
 
         self.emp_mgmt = tk.StringVar()
         self.emp_name = tk.StringVar()
+        self.emp_office = tk.StringVar()
         self.emp_job = tk.StringVar()
         self.emp_qual = tk.StringVar()
+        self.emp_pattern = tk.StringVar()
+        self._emp_pattern_map = {}        # 表示名 → パターンID
         field(0, "管理番号",
               lambda p: ttk.Entry(p, textvariable=self.emp_mgmt, width=14))
         field(1, "氏名（必須）",
               lambda p: ttk.Entry(p, textvariable=self.emp_name, width=20))
+
+        def make_office(p):
+            # 所属は入力も選択もできる（既に使った所属が候補に出る）
+            self.emp_office_cb = ttk.Combobox(p, textvariable=self.emp_office,
+                                              values=[], width=16)
+            return self.emp_office_cb
+
+        field(2, "所属", make_office)
 
         def make_job(p):
             cb = ttk.Combobox(p, textvariable=self.emp_job, values=jobs.labels(),
@@ -348,12 +356,20 @@ class App(tk.Tk):
                                             width=14, state="readonly")
             return self.emp_qual_cb
 
-        field(2, "職種（必須）", make_job)
-        field(3, "資格（必須）", make_qual)
+        def make_pattern(p):
+            self.emp_pattern_cb = ttk.Combobox(p, textvariable=self.emp_pattern,
+                                               values=[PATTERN_STD], width=16,
+                                               state="readonly")
+            self.emp_pattern.set(PATTERN_STD)
+            return self.emp_pattern_cb
 
-        form.columnconfigure(4, weight=1)      # 余白を右端に寄せる
+        field(3, "職種（必須）", make_job)
+        field(4, "資格（必須）", make_qual)
+        field(5, "給与パターン", make_pattern)
+
+        form.columnconfigure(6, weight=1)      # 余白を右端に寄せる
         bar = ttk.Frame(form)
-        bar.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(16, 0))
+        bar.grid(row=2, column=0, columnspan=8, sticky="ew", pady=(16, 0))
         ttk.Button(bar, text="この内容で登録", command=self._emp_add,
                    style="Primary.TButton").pack(side="left")
         ttk.Button(bar, text="選択中を上書き", command=self._emp_update).pack(
@@ -364,32 +380,124 @@ class App(tk.Tk):
                    style="Danger.TButton").pack(side="right")
         self._refresh_employees()
 
+    _EMP_UNSET = "（所属未設定）"
+
+    def _emp_make_tree(self, parent):
+        """所属タブ1枚分の従業員ツリーを作る。"""
+        cols = ("id", "mgmt_no", "name", "job", "qualification", "pattern")
+        heads = {"id": "ID", "mgmt_no": "管理番号", "name": "氏名", "job": "職種",
+                 "qualification": "資格", "pattern": "給与パターン"}
+        widths = {"id": 56, "mgmt_no": 120, "name": 180, "job": 100,
+                  "qualification": 130, "pattern": 140}
+        box, tv = theme.scrolled_tree(parent, cols, height=9)
+        theme.setup_tree(tv, numeric=("id",),
+                         center=("job", "qualification", "pattern"),
+                         widths=widths, heads=heads, stretch="name")
+        box.pack(fill="both", expand=True)
+        tv.bind("<<TreeviewSelect>>", self._emp_on_select)
+        self._sortable(tv, numeric_cols=("id",))
+        return tv
+
     def _refresh_employees(self):
-        self.emp_tree.delete(*self.emp_tree.get_children())
-        for e in db.list_employees():
-            self.emp_tree.insert("", "end", values=(
-                e["id"], e["mgmt_no"] or "", e["name"], jobs.label(e.get("job")),
-                e["qualification"] or ""))
-        theme.stripe(self.emp_tree)
+        if not hasattr(self, "emp_nb"):
+            return
+        # いま開いている所属タブを覚えておき、作り直した後に戻す
+        try:
+            cur = self.emp_nb.tab(self.emp_nb.select(), "text") if self.emp_nb.tabs() \
+                else None
+        except tk.TclError:
+            cur = None
+        for fr in self._emp_tab_frames:
+            fr.destroy()
+        self._emp_tab_frames = []
+        self.emp_trees = {}
+        self.emp_tree = None
+
+        emps = db.list_employees()
+        groups = {}
+        for e in emps:
+            key = (e.get("office") or "").strip() or self._EMP_UNSET
+            groups.setdefault(key, []).append(e)
+        # 所属名は名前順、未設定は末尾。1人もいなければ空タブを1枚出す。
+        names = sorted(k for k in groups if k != self._EMP_UNSET)
+        if self._EMP_UNSET in groups:
+            names.append(self._EMP_UNSET)
+        if not names:
+            names = [self._EMP_UNSET]
+            groups[self._EMP_UNSET] = []
+
+        for office in names:
+            frame = ttk.Frame(self.emp_nb, padding=(0, 10, 0, 0),
+                              style="Page.TFrame")
+            self.emp_nb.add(frame, text=f"  {office}（{len(groups[office])}）  ")
+            self._emp_tab_frames.append(frame)
+            tv = self._emp_make_tree(frame)
+            self.emp_trees[office] = tv
+            for e in groups[office]:
+                pat = db.get_pay_pattern(e.get("pattern_id"))
+                tv.insert("", "end", iid=str(e["id"]), values=(
+                    e["id"], e["mgmt_no"] or "", e["name"], jobs.label(e.get("job")),
+                    e["qualification"] or "", pat["name"] if pat else "標準"))
+            theme.stripe(tv)
+
+        self.emp_tree = self.emp_trees[names[0]]
+        # 作り直す前に開いていた所属タブへ戻す（タブ見出しは "所属（件数）"）
+        cur_office = cur.strip().rsplit("（", 1)[0] if cur else None
+        if cur_office and cur_office in self.emp_trees:
+            self.emp_nb.select(self._emp_tab_frames[names.index(cur_office)])
+            self.emp_tree = self.emp_trees[cur_office]
+        # 所属の入力候補を最新にする
+        if hasattr(self, "emp_office_cb"):
+            self.emp_office_cb["values"] = db.list_offices()
+
+    def _emp_refresh_patterns(self, keep=False):
+        """選んだ職種の給与パターンを、割り当て用プルダウンに入れる。"""
+        if not hasattr(self, "emp_pattern_cb"):
+            return
+        job = jobs.from_label(self.emp_job.get())
+        cur = self.emp_pattern.get()
+        self._emp_pattern_map = {}
+        names = [PATTERN_STD]
+        for p in (db.list_pay_patterns(job) if job else []):
+            names.append(p["name"])
+            self._emp_pattern_map[p["name"]] = p["id"]
+        self.emp_pattern_cb["values"] = names
+        if not keep or cur not in names:
+            self.emp_pattern.set(PATTERN_STD)
 
     def _emp_job_changed(self, keep_qual=False):
-        """職種を選ぶと、資格の選択肢をその職種のものにする。"""
+        """職種を選ぶと、資格・給与パターンの選択肢をその職種のものにする。"""
         job = jobs.from_label(self.emp_job.get())
         quals = jobs.qualifications(job)
         self.emp_qual_cb["values"] = quals
         if not keep_qual or self.emp_qual.get() not in quals:
             self.emp_qual.set(quals[0] if len(quals) == 1 else "")
+        self._emp_refresh_patterns(keep=keep_qual)
 
-    def _emp_on_select(self, _e=None):
-        sel = self.emp_tree.selection()
+    def _emp_on_select(self, event=None):
+        tree = getattr(event, "widget", None) or self.emp_tree
+        sel = tree.selection()
         if not sel:
             return
-        _id, mgmt, name, job_text, qual = self.emp_tree.item(sel[0])["values"]
-        self.emp_mgmt.set(mgmt)
-        self.emp_name.set(name)
-        self.emp_job.set(job_text if jobs.from_label(job_text) else "")
-        self.emp_qual.set(qual)
+        # この所属タブのツリーを操作対象にし、他タブの選択は外す
+        self.emp_tree = tree
+        for tv in self.emp_trees.values():
+            if tv is not tree and tv.selection():
+                tv.selection_remove(tv.selection())
+        eid = int(tree.item(sel[0])["values"][0])
+        emp = next((e for e in db.list_employees() if e["id"] == eid), None)
+        if not emp:
+            return
+        self.emp_mgmt.set(emp.get("mgmt_no") or "")
+        self.emp_name.set(emp["name"])
+        self.emp_office.set(emp.get("office") or "")
+        self.emp_job.set(jobs.label(emp.get("job")) if jobs.from_label(
+            jobs.label(emp.get("job"))) else "")
+        self.emp_qual.set(emp.get("qualification") or "")
         self._emp_job_changed(keep_qual=True)
+        pat = db.get_pay_pattern(emp.get("pattern_id"))
+        self.emp_pattern.set(pat["name"] if pat and pat["name"]
+                             in self.emp_pattern_cb["values"] else PATTERN_STD)
 
     def _emp_form_values(self):
         name = self.emp_name.get().strip()
@@ -404,7 +512,9 @@ class App(tk.Tk):
         if not qual:
             messagebox.showwarning("入力不足", "資格を選択してください。")
             return None
-        return self.emp_mgmt.get().strip(), name, job, qual
+        pattern_id = self._emp_pattern_map.get(self.emp_pattern.get())
+        office = self.emp_office.get().strip()
+        return self.emp_mgmt.get().strip(), name, job, qual, pattern_id, office
 
     def _emp_add(self):
         v = self._emp_form_values()
@@ -418,7 +528,7 @@ class App(tk.Tk):
         self._after_employee_change()
 
     def _emp_update(self):
-        sel = self.emp_tree.selection()
+        sel = self.emp_tree.selection() if self.emp_tree else ()
         if not sel:
             messagebox.showinfo("選択なし", "更新する従業員を一覧から選択してください。")
             return
@@ -439,7 +549,7 @@ class App(tk.Tk):
             self.notify("従業員の登録を保存し、開いている計算結果に職種・資格を反映しました。")
 
     def _emp_delete(self):
-        sel = self.emp_tree.selection()
+        sel = self.emp_tree.selection() if self.emp_tree else ()
         if not sel:
             messagebox.showinfo("選択なし", "削除する従業員を選択してください。")
             return
@@ -454,9 +564,13 @@ class App(tk.Tk):
     def _emp_clear(self):
         self.emp_mgmt.set("")
         self.emp_name.set("")
+        self.emp_office.set("")
         self.emp_job.set("")
         self.emp_qual.set("")
         self.emp_qual_cb["values"] = []
+        self.emp_pattern.set(PATTERN_STD)
+        self.emp_pattern_cb["values"] = [PATTERN_STD]
+        self._emp_pattern_map = {}
 
     # ============================================================ 給与計算
     def _build_calc(self):
@@ -643,9 +757,14 @@ class App(tk.Tk):
             base = os.path.basename(path)
             try:
                 if path.lower().endswith(".pdf"):
-                    d = schedule_pdf.read(path)
-                    name = d["person"] or os.path.splitext(base)[0]
-                    sources.append((name, d["rows"]))
+                    # 1つのPDFに複数人分が入っていても、職員ごとに分けて読む
+                    people = schedule_pdf.read_people(path)
+                    multi = len(people) > 1
+                    for i, d in enumerate(people):
+                        name = d["person"] or (
+                            f"{os.path.splitext(base)[0]}（{i + 1}人目）" if multi
+                            else os.path.splitext(base)[0])
+                        sources.append((name, d["rows"]))
                 else:
                     wb = openpyxl.load_workbook(path, data_only=True)
                     for ws in wb.worksheets:
@@ -730,11 +849,26 @@ class App(tk.Tk):
                                   use_kitei=self._use_kitei())
 
     def _rates(self, job):
-        """計算画面に入っている、その職種の単価。"""
+        """計算画面に入っている、その職種の標準の単価。"""
         if job not in self.rate_vars:
             return {}
         return {_RATE_KEY[k]: float(parse_int(v.get()))
                 for k, v in self.rate_vars[job].items()}
+
+    def _rates_for_person(self, job, emp):
+        """その人に適用する単価と、給与パターン名（無ければ None）。
+
+        従業員に給与パターンが割り当てられていれば、その職種のパターンの単価を使う。
+        割り当てが無ければ、計算画面（その他項目設定の標準）の単価を使う。
+        """
+        if job not in jobs.JOBS:
+            return {}, None
+        pid = emp.get("pattern_id") if emp else None
+        if pid:
+            pat = db.get_pay_pattern(pid)
+            if pat and pat.get("job") == job:
+                return db.pattern_rates(job, pat.get("rates")), pat.get("name")
+        return self._rates(job), None
 
     def _period_ym(self):
         m = re.match(r"^\s*(\d{4})\D+(\d{1,2})", self.var_period.get())
@@ -745,15 +879,20 @@ class App(tk.Tk):
             self.calc_nb.forget(tab)
         self.person_tabs.clear()
 
-    def _compute_person(self, person, rows, saved_job=None, select=False):
-        """1人分を職種を決めて計算し、結果タブを作る（同名のタブは作り直す）。"""
+    def _compute_person(self, person, rows, saved_job=None, select=False,
+                        out_of_month=0):
+        """1人分を職種を決めて計算し、結果タブを作る（同名のタブは作り直す）。
+
+        out_of_month: この人の実績のうち、指定月以外で計算から除いた件数。
+        """
         period = self.var_period.get()
         job, why, note = self._resolve_job(person, rows, saved_job)
         db.save_work_data(person, period, rows, job)
         flags = db.get_kotsu_flags(person, period)
         res = self._calc(job, rows, flags)
         index = self._remove_person_tab(person)
-        self._add_person_tab(person, job, why, note, res, rows=rows, index=index)
+        self._add_person_tab(person, job, why, note, res, rows=rows, index=index,
+                             out_of_month=out_of_month)
         if select:
             self.calc_nb.select(self.person_tabs[person]["frame"])
         return job, res
@@ -775,7 +914,7 @@ class App(tk.Tk):
                 continue
             # 対象月の生データを保存(氏名+対象月で上書き)。
             # 交通費あり/なしの手動設定は保持されるので、それを反映して計算する。
-            job, res = self._compute_person(person, rows)
+            job, res = self._compute_person(person, rows, out_of_month=dropped)
             if job is None:
                 unknown.append(person)
             elif res["errors"]:
@@ -788,7 +927,7 @@ class App(tk.Tk):
     def _report(self, period, errors, dropped_total=0, empty=(), unknown=()):
         extra = ""
         if dropped_total:
-            extra += f"　対象月以外の {dropped_total} 件は除きました。"
+            extra += f"　指定月以外の勤務実績 {dropped_total} 件がありますが、計算していません。"
         if empty:
             extra += f"　{'、'.join(empty)} は {period} の実績がありません。"
         if unknown:
@@ -812,25 +951,28 @@ class App(tk.Tk):
             self.calculate()
             return
         for person, st in list(self.person_tabs.items()):
-            self._compute_person(person, st["rows"], saved_job=st["job"])
+            self._compute_person(person, st["rows"], saved_job=st["job"],
+                                 out_of_month=st.get("out_of_month", 0))
         self._sync_calc_empty()
 
     # ------------------------------------------------------------ 人ごとの結果
-    def _add_person_tab(self, person, job, why, note, res, rows=None, index=None):
+    def _add_person_tab(self, person, job, why, note, res, rows=None, index=None,
+                        out_of_month=0):
         frame = ttk.Frame(self.calc_nb, padding=(0, 14, 0, 0), style="Page.TFrame")
         title = f"  {person}（{jobs.label(job)}）  "
         if index is None or index >= len(self.calc_nb.tabs()):
             self.calc_nb.add(frame, text=title)
         else:
             self.calc_nb.insert(index, frame, text=title)
-        rates = self._rates(job)
+        emp = db.get_employee_by_name(person)
+        rates, pattern_name = self._rates_for_person(job, emp)
         kotsu_unit = parse_int(self.var_kotsu.get())
         st = {"person": person, "job": job, "res": res, "rates": rates,
-              "kotsu_unit": kotsu_unit, "rows": rows, "frame": frame}
+              "kotsu_unit": kotsu_unit, "rows": rows, "frame": frame,
+              "pattern": pattern_name, "out_of_month": out_of_month}
         self.person_tabs[person] = st
 
         # 従業員登録から資格を照合し、資格手当(円/時)の初期値を決める
-        emp = db.get_employee_by_name(person)
         qual = emp.get("qualification") if emp else None
         if job and qual not in jobs.qualifications(job):
             qual = None
@@ -857,6 +999,9 @@ class App(tk.Tk):
                 side="right")
         if note:
             ttk.Label(jf, text=note, style="Warn.TLabel").pack(side="left", padx=(12, 0))
+        if st.get("pattern"):
+            ttk.Label(jf, text=f"給与パターン：{st['pattern']}",
+                      style="Strong.TLabel").pack(side="left", padx=(12, 0))
 
         if job is None:
             ttk.Label(frame, text="職種が決まらないため計算していません。上で職種を選ぶと、"
@@ -870,6 +1015,14 @@ class App(tk.Tk):
             return
 
         unit = jobs.unit_min(job)
+
+        # 指定月以外の実績があれば、計算していないことを結果の先頭で明示する
+        if out_of_month:
+            ttk.Label(
+                frame,
+                text=f"指定月（{self.var_period.get()}）以外の勤務実績 {out_of_month} 件が"
+                     "ありますが、計算していません。",
+                style="PageAlert.TLabel").pack(anchor="w", pady=(0, 10))
 
         # --- 上段: 稼働の要約（左） と 合計支給額（右・この画面の主役）-----
         top = ttk.Frame(frame, style="Page.TFrame")
@@ -1034,7 +1187,8 @@ class App(tk.Tk):
             quals = jobs.qualifications(job)
             qual = emp.get("qualification") if emp.get("qualification") in quals else \
                 (quals[0] if len(quals) == 1 else "")
-            db.update_employee(emp["id"], emp.get("mgmt_no") or "", emp["name"], job, qual)
+            db.update_employee(emp["id"], emp.get("mgmt_no") or "", emp["name"], job,
+                               qual, office=emp.get("office") or "")
             self._refresh_employees()
         self.job_override[person] = job
         _job, res = self._compute_person(person, st["rows"], saved_job=job, select=True)
@@ -1093,19 +1247,50 @@ class App(tk.Tk):
 
     def _record_from_tab(self, person):
         st = self.person_tabs[person]
-        return calc.build_record(
+        rec = calc.build_record(
             st["job"], person, self.var_period.get(), st["res"], st["rates"],
             st["kotsu_unit"],
             shikaku_rate=parse_int(st["var_shikaku"].get()),
             other1=parse_int(st["var_other1"].get()),
             other2=parse_int(st["var_other2"].get()))
+        emp = db.get_employee_by_name(person)
+        rec["mgmt_no"] = (emp.get("mgmt_no") if emp else "") or ""
+        return rec
+
+    def _check_duplicate(self, rec, ask=True):
+        """二重計算の確認。戻り: True=保存してよい / False=中止。
+
+        同じ対象月に同一氏名または同一管理番号の記録があれば警告する。
+        確定済みがあれば中止、未確定なら上書きの可否を尋ねて古い記録を消す。
+        """
+        dups = db.duplicate_records(rec.get("period"), rec.get("person"),
+                                    rec.get("mgmt_no"))
+        if not dups:
+            return True
+        if any(d.get("confirmed") for d in dups):
+            messagebox.showwarning(
+                "確定済み",
+                f"{rec['person']}（{rec.get('period')}）には確定済みのデータがあります。\n"
+                "確定を取り消してから実行してください。")
+            return False
+        if ask and not messagebox.askyesno(
+                "既に計算済み",
+                f"{rec['person']}（{rec.get('period')}）は既に計算済みです。\n"
+                "上書きしますか？"):
+            return False
+        for d in dups:
+            db.delete_record(d["id"])
+        return True
 
     def _computed_people(self):
         """計算できている（職種が決まっている）人。"""
         return [p for p, st in self.person_tabs.items() if st["job"] in jobs.JOBS]
 
     def save_record(self, person):
-        db.save_record(self._record_from_tab(person))
+        rec = self._record_from_tab(person)
+        if not self._check_duplicate(rec):
+            return
+        db.save_record(rec)
         self.notify(f"{person} の記録を保存しました。")
         self._refresh_records()
 
@@ -1113,13 +1298,28 @@ class App(tk.Tk):
         people = self._computed_people()
         if not people:
             return
+        saved, locked, cancelled = 0, [], 0
         for person in people:
-            db.save_record(self._record_from_tab(person))
+            rec = self._record_from_tab(person)
+            dups = db.duplicate_records(rec.get("period"), rec.get("person"),
+                                        rec.get("mgmt_no"))
+            if dups and any(d.get("confirmed") for d in dups):
+                locked.append(person)
+                continue
+            if not self._check_duplicate(rec):   # 未確定の上書き可否を1人ずつ確認
+                cancelled += 1
+                continue
+            db.save_record(rec)
+            saved += 1
         skipped = len(self.person_tabs) - len(people)
-        msg = f"{len(people)}名の記録を保存しました。"
+        msg = f"{saved}名の記録を保存しました。"
+        if locked:
+            msg += f" 確定済みの {'、'.join(locked)} は上書きしていません（確定の取消が必要）。"
+        if cancelled:
+            msg += f" 上書きをやめた {cancelled}名は保存していません。"
         if skipped:
             msg += f" 職種が決まっていない {skipped}名は保存していません。"
-        self.notify(msg, "warn" if skipped else "ok")
+        self.notify(msg, "warn" if (locked or cancelled or skipped) else "ok")
         self._refresh_records()
 
     def export_pdf(self, person):
@@ -1259,20 +1459,24 @@ class App(tk.Tk):
         theme.section(
             t, "労働記録",
             "PDF・Excel読込・貼り付けの都度、氏名＋対象月ごとに自動保存されます。"
-            "アプリを閉じても残り、勤務実績・個人出勤簿として出力できます。").pack(
+            "アプリを閉じても残り、勤務実績・個人出勤簿として出力できます。"
+            "複数行を選んで（Ctrl・Shift）まとめて削除できます。",
+            note="「確定」列をクリックするか下のボタンで、行ごとに確定／取消できます。").pack(
             anchor="w", fill="x")
 
-        cols = ("id", "job", "person", "period", "lines", "updated_at")
-        heads = {"id": "ID", "job": "職種", "person": "氏名", "period": "対象月",
-                 "lines": "明細行数", "updated_at": "保存日時"}
-        widths = {"id": 56, "job": 100, "person": 150, "period": 110, "lines": 90,
-                  "updated_at": 170}
+        cols = ("id", "confirmed", "job", "person", "period", "lines", "updated_at")
+        heads = {"id": "ID", "confirmed": "確定", "job": "職種", "person": "氏名",
+                 "period": "対象月", "lines": "明細行数", "updated_at": "保存日時"}
+        widths = {"id": 56, "confirmed": 64, "job": 100, "person": 150,
+                  "period": 110, "lines": 90, "updated_at": 170}
         box, tv = theme.scrolled_tree(t, cols, height=7)
         theme.setup_tree(tv, numeric=("id", "lines"),
-                         center=("job", "period", "updated_at"),
+                         center=("confirmed", "job", "period", "updated_at"),
                          widths=widths, heads=heads, stretch="person")
         box.pack(fill="x", pady=(12, 0))
+        tv.tag_configure("confirmed", foreground=theme.OK)
         tv.bind("<<TreeviewSelect>>", self._wd_on_select)
+        tv.bind("<Button-1>", self._wd_click)
         self.wd_tree = tv
         self._sortable(tv, numeric_cols=("id", "lines"))
 
@@ -1285,6 +1489,10 @@ class App(tk.Tk):
                    command=self._wd_reload_selected).pack(side="left")
         ttk.Button(bar, text="同じ月をすべて再読込", style="Small.TButton",
                    command=self._wd_reload_all).pack(side="left", padx=8)
+        ttk.Button(bar, text="選択を確定",
+                   command=lambda: self._wd_set_confirmed(1)).pack(side="left", padx=8)
+        ttk.Button(bar, text="確定を取消", style="Small.TButton",
+                   command=lambda: self._wd_set_confirmed(0)).pack(side="left")
         ttk.Button(bar, text="選択を削除", command=self._wd_delete,
                    style="Danger.TButton").pack(side="right")
         ttk.Button(bar, text="再表示", command=self._refresh_workdata,
@@ -1335,11 +1543,45 @@ class App(tk.Tk):
             return
         self.wd_tree.delete(*self.wd_tree.get_children())
         for d in db.list_work_data():
-            self.wd_tree.insert("", "end", values=(
-                d["id"], jobs.label(d.get("job")), d["person"], d["period"] or "",
+            done = bool(d.get("confirmed"))
+            self.wd_tree.insert("", "end", iid=str(d["id"]),
+                                tags=("confirmed",) if done else (), values=(
+                d["id"], "確定" if done else "—", jobs.label(d.get("job")),
+                d["person"], d["period"] or "",
                 f"{len(d['rows'])}行", d["updated_at"]))
         theme.stripe(self.wd_tree)
         self._wd_clear_detail()
+
+    def _wd_click(self, event):
+        """「確定」列をクリックしたら、その行の確定を切り替える。"""
+        if self.wd_tree.identify_region(event.x, event.y) != "cell":
+            return
+        if self.wd_tree.identify_column(event.x) != "#2":   # 確定列
+            return
+        iid = self.wd_tree.identify_row(event.y)
+        if not iid:
+            return
+        d = db.get_work_data(int(iid))
+        if d:
+            db.set_work_data_confirmed(int(iid), not d.get("confirmed"))
+            self._refresh_workdata()
+            self.wd_tree.selection_set(iid)
+
+    def _wd_set_confirmed(self, value):
+        ids = self._wd_selected_ids()
+        if not ids:
+            return
+        for wid in ids:
+            db.set_work_data_confirmed(wid, value)
+        self._refresh_workdata()
+        self.notify(f"{len(ids)}件を{'確定' if value else '未確定に'}しました。")
+
+    def _wd_selected_ids(self):
+        sel = self.wd_tree.selection()
+        if not sel:
+            messagebox.showinfo("選択なし", "労働記録を選択してください。")
+            return []
+        return [int(self.wd_tree.item(i)["values"][0]) for i in sel]
 
     # ------------------------------------------------------------ 明細・交通費切替
     def _wd_job(self, d):
@@ -1490,15 +1732,14 @@ class App(tk.Tk):
         self.notify(f"{period} の取込データ {len(data)} 件を再読込しました。")
 
     def _wd_delete(self):
-        sel = self.wd_tree.selection()
-        if not sel:
-            messagebox.showinfo("選択なし", "削除するデータを選択してください。")
+        ids = self._wd_selected_ids()
+        if not ids:
             return
-        wid = int(self.wd_tree.item(sel[0])["values"][0])
-        if messagebox.askyesno("確認", "選択した労働記録を削除しますか？"):
-            db.delete_work_data(wid)
+        if messagebox.askyesno("確認", f"選択した {len(ids)}件の労働記録を削除しますか？"):
+            for wid in ids:
+                db.delete_work_data(wid)
             self._refresh_workdata()
-            self.notify("削除しました。")
+            self.notify(f"{len(ids)}件を削除しました。")
 
     def _wd_selected(self):
         sel = self.wd_tree.selection()
@@ -1570,28 +1811,38 @@ class App(tk.Tk):
         t = self.tab_records
         theme.section(
             t, "計算記録",
-            "「記録保存」した計算結果です。見出しをクリックすると並び替えできます。").pack(
+            "「記録保存」した計算結果です。見出しをクリックすると並び替えできます。"
+            "複数行を選んで（Ctrl・Shift）まとめて削除できます。",
+            note="「確定」列をクリックするか下のボタンで、行ごとに確定／取消できます。"
+                 "確定した記録は、同じ月の二重計算で上書きされません。").pack(
             anchor="w", fill="x")
 
-        cols = ("id", "job", "person", "period", "visits", "total_min", "total_amount",
-                "created_at")
-        heads = {"id": "ID", "job": "職種", "person": "氏名", "period": "対象月",
-                 "visits": "訪問", "total_min": "勤務時間", "total_amount": "支給額",
-                 "created_at": "保存日時"}
-        widths = {"id": 56, "job": 100, "person": 140, "period": 110, "visits": 80,
-                  "total_min": 100, "total_amount": 130, "created_at": 170}
+        cols = ("id", "confirmed", "job", "person", "period", "visits", "total_min",
+                "total_amount", "created_at")
+        heads = {"id": "ID", "confirmed": "確定", "job": "職種", "person": "氏名",
+                 "period": "対象月", "visits": "訪問", "total_min": "勤務時間",
+                 "total_amount": "支給額", "created_at": "保存日時"}
+        widths = {"id": 56, "confirmed": 64, "job": 100, "person": 140,
+                  "period": 110, "visits": 80, "total_min": 100,
+                  "total_amount": 130, "created_at": 170}
         box, tv = theme.scrolled_tree(t, cols, height=14)
         theme.setup_tree(tv, numeric=("id", "visits", "total_min", "total_amount"),
-                         center=("job", "period", "created_at"),
+                         center=("confirmed", "job", "period", "created_at"),
                          widths=widths, heads=heads, stretch="person")
         box.pack(fill="both", expand=True, pady=(12, 0))
+        tv.tag_configure("confirmed", foreground=theme.OK)
         self.rec_tree = tv
         self._sortable(tv, numeric_cols=("id", "visits", "total_min",
                                          "total_amount"))
+        tv.bind("<Button-1>", self._rec_click)
 
         bar = self._toolbar(t, pady=(12, 0))
         ttk.Button(bar, text="給与明細PDFを出力", command=self._rec_pdf,
                    style="Primary.TButton").pack(side="left")
+        ttk.Button(bar, text="選択を確定", command=lambda: self._rec_set_confirmed(1)).pack(
+            side="left", padx=8)
+        ttk.Button(bar, text="確定を取消", command=lambda: self._rec_set_confirmed(0),
+                   style="Small.TButton").pack(side="left")
         ttk.Button(bar, text="再読み込み", command=self._refresh_records,
                    style="Small.TButton").pack(side="left", padx=8)
         ttk.Button(bar, text="選択を削除", command=self._rec_delete,
@@ -1603,18 +1854,49 @@ class App(tk.Tk):
             return
         self.rec_tree.delete(*self.rec_tree.get_children())
         for r in db.list_records():
-            self.rec_tree.insert("", "end", values=(
-                r["id"], jobs.label(r.get("job")), r["person"], r["period"],
+            done = bool(r.get("confirmed"))
+            self.rec_tree.insert("", "end", iid=str(r["id"]),
+                                 tags=("confirmed",) if done else (), values=(
+                r["id"], "確定" if done else "—", jobs.label(r.get("job")),
+                r["person"], r["period"],
                 f"{r['visits']}件", f"{(r['total_min'] or 0)/60:.2f}h",
                 f"{r['total_amount']:,}円", r["created_at"]))
         theme.stripe(self.rec_tree)
 
-    def _selected_rec_id(self):
+    def _rec_click(self, event):
+        """「確定」列をクリックしたら、その行の確定を切り替える。"""
+        if self.rec_tree.identify_region(event.x, event.y) != "cell":
+            return
+        if self.rec_tree.identify_column(event.x) != "#2":   # 確定列
+            return
+        iid = self.rec_tree.identify_row(event.y)
+        if not iid:
+            return
+        rec = db.get_record(int(iid))
+        if rec:
+            db.set_record_confirmed(int(iid), not rec.get("confirmed"))
+            self._refresh_records()
+            self.rec_tree.selection_set(iid)
+
+    def _rec_set_confirmed(self, value):
+        ids = self._selected_rec_ids()
+        if not ids:
+            return
+        for rid in ids:
+            db.set_record_confirmed(rid, value)
+        self._refresh_records()
+        self.notify(f"{len(ids)}件を{'確定' if value else '未確定に'}しました。")
+
+    def _selected_rec_ids(self):
         sel = self.rec_tree.selection()
         if not sel:
             messagebox.showinfo("選択なし", "記録を選択してください。")
-            return None
-        return int(self.rec_tree.item(sel[0])["values"][0])
+            return []
+        return [int(self.rec_tree.item(i)["values"][0]) for i in sel]
+
+    def _selected_rec_id(self):
+        ids = self._selected_rec_ids()
+        return ids[0] if ids else None
 
     def _rec_pdf(self):
         rid = self._selected_rec_id()
@@ -1631,12 +1913,14 @@ class App(tk.Tk):
             os.startfile(path)
 
     def _rec_delete(self):
-        rid = self._selected_rec_id()
-        if rid is None:
+        ids = self._selected_rec_ids()
+        if not ids:
             return
-        if messagebox.askyesno("確認", "選択した記録を削除しますか？"):
-            db.delete_record(rid)
+        if messagebox.askyesno("確認", f"選択した {len(ids)}件の記録を削除しますか？"):
+            for rid in ids:
+                db.delete_record(rid)
             self._refresh_records()
+            self.notify(f"{len(ids)}件を削除しました。")
 
     # ============================================================ 全員総計
     def _build_totals(self):
@@ -2030,15 +2314,19 @@ class App(tk.Tk):
                     side="left", padx=(5, 0))
 
         # --- 職種ごとの時給・資格手当 --------------------------------------
+        self.pat_trees = {}
         for job in jobs.ORDER:
             j = jobs.JOBS[job]
             c, f = theme.card(t)
             c.pack(fill="x", pady=(12, 0))
             theme.field_head(f, f"{j['label']}　（{j['long']}）").pack(anchor="w")
+            ttk.Label(f, text="下の単価が標準です（給与パターンを割り当てていない従業員に使います）。",
+                      style="Faint.TLabel").pack(anchor="w")
             money_fields(f, [(db.jkey(job, k), label, "円/時")
                              for k, label, _d in j["rates"]])
             money_fields(f, [(db.shikaku_key(job, i), f"資格手当：{q}", "円/時")
                              for i, q in enumerate(j["qualifications"])])
+            self._build_pattern_section(f, job)
 
         # --- 共通 -------------------------------------------------------
         c1, f1 = theme.card(t)
@@ -2130,6 +2418,141 @@ class App(tk.Tk):
         ttk.Button(f5, text="更新を確認", style="Small.TButton",
                    command=lambda: updater.check_for_updates(
                        self, silent=False)).pack(side="right")
+
+    # ------------------------------------------------------------ 給与パターン
+    def _build_pattern_section(self, parent, job):
+        """職種カードの中に、給与パターンの一覧と 追加／編集／削除 を置く。"""
+        ttk.Separator(parent, orient="horizontal").pack(fill="x", pady=(12, 10))
+        theme.field_head(parent, "給与パターン（標準とは別の単価。従業員ごとに割り当てられます）").pack(
+            anchor="w")
+        ttk.Label(parent, text="職種のタブごとに複数登録できます。登録後、"
+                              "「従業員管理」で各従業員に割り当ててください。",
+                  style="Faint.TLabel").pack(anchor="w", pady=(0, 6))
+
+        cols = ("id", "name", "rates")
+        heads = {"id": "ID", "name": "パターン名", "rates": "単価"}
+        widths = {"id": 48, "name": 180, "rates": 520}
+        box, tv = theme.scrolled_tree(parent, cols, height=3)
+        theme.setup_tree(tv, numeric=("id",), widths=widths, heads=heads,
+                         stretch="rates")
+        box.pack(fill="x", pady=(2, 0))
+        tv.bind("<Double-1>", lambda _e, jb=job: self._pattern_edit(jb))
+        self.pat_trees[job] = tv
+
+        bar = self._toolbar(parent, pady=(8, 0))
+        ttk.Button(bar, text="パターンを追加", style="Small.TButton",
+                   command=lambda jb=job: self._pattern_dialog(jb)).pack(side="left")
+        ttk.Button(bar, text="選択を編集", style="Small.TButton",
+                   command=lambda jb=job: self._pattern_edit(jb)).pack(side="left", padx=8)
+        ttk.Button(bar, text="選択を削除", style="Danger.TButton",
+                   command=lambda jb=job: self._pattern_delete(jb)).pack(side="left")
+        self._refresh_patterns(job)
+
+    def _pattern_rates_text(self, job, rates):
+        """一覧に出す単価の要約（研修1100 / 生活1200 …）。"""
+        parts = []
+        for k, label, _d in jobs.JOBS[job]["rates"]:
+            parts.append(f"{label.split('（')[0]} {parse_int(rates.get(k, 0)):,}")
+        return " / ".join(parts)
+
+    def _refresh_patterns(self, job):
+        tv = self.pat_trees.get(job)
+        if tv is None:
+            return
+        tv.delete(*tv.get_children())
+        for p in db.list_pay_patterns(job):
+            tv.insert("", "end", iid=str(p["id"]), values=(
+                p["id"], p["name"], self._pattern_rates_text(job, p["rates"])))
+        theme.stripe(tv)
+        # 従業員フォームのプルダウンも最新にする（同じ職種を選んでいれば）
+        if hasattr(self, "emp_pattern_cb") and jobs.from_label(
+                self.emp_job.get()) == job:
+            self._emp_refresh_patterns(keep=True)
+
+    def _pattern_selected_id(self, job):
+        tv = self.pat_trees.get(job)
+        sel = tv.selection() if tv else ()
+        if not sel:
+            messagebox.showinfo("選択なし", "給与パターンを一覧から選択してください。")
+            return None
+        return int(sel[0])
+
+    def _pattern_edit(self, job):
+        pid = self._pattern_selected_id(job)
+        if pid is not None:
+            self._pattern_dialog(job, pid)
+
+    def _pattern_delete(self, job):
+        pid = self._pattern_selected_id(job)
+        if pid is None:
+            return
+        pat = db.get_pay_pattern(pid)
+        if pat and messagebox.askyesno(
+                "確認", f"給与パターン「{pat['name']}」を削除しますか？\n"
+                        "このパターンを割り当てている従業員は標準に戻ります。"):
+            db.delete_pay_pattern(pid)
+            self._refresh_patterns(job)
+            self._refresh_employees()
+            self.notify("給与パターンを削除しました。")
+
+    def _pattern_dialog(self, job, pid=None):
+        """給与パターンの追加・編集ダイアログ（職種の単価項目を入力）。"""
+        pat = db.get_pay_pattern(pid) if pid else None
+        init_rates = pat["rates"] if pat else db.default_pattern_rates(job)
+
+        dlg = tk.Toplevel(self)
+        dlg.title("給与パターンの編集" if pat else "給与パターンの追加")
+        dlg.transient(self)
+        dlg.configure(bg=theme.CREAM)
+        head = tk.Frame(dlg, bg=theme.INK, height=48)
+        head.pack(fill="x")
+        head.pack_propagate(False)
+        tk.Frame(head, bg=theme.GOLD, width=4).pack(side="left", fill="y")
+        tk.Label(head, text=f"{jobs.label(job)} の給与パターン", bg=theme.INK,
+                 fg=theme.ON_INK, font=theme.FONT_H).pack(side="left", padx=14)
+
+        body = ttk.Frame(dlg, style="Page.TFrame", padding=(16, 14))
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="パターン名", style="PageDesc.TLabel").pack(anchor="w")
+        var_name = tk.StringVar(value=pat["name"] if pat else "")
+        ttk.Entry(body, textvariable=var_name, width=30).pack(anchor="w", pady=(3, 12))
+
+        theme.field_head(body, "単価（円/時）").pack(anchor="w")
+        grid = ttk.Frame(body)
+        grid.pack(fill="x", pady=(8, 0))
+        rate_vars = {}
+        for i, (k, label, _d) in enumerate(jobs.JOBS[job]["rates"]):
+            b = ttk.Frame(grid)
+            b.grid(row=i // 3, column=i % 3, sticky="w", padx=(0, 22), pady=(0, 10))
+            theme.field_head(b, label).pack(anchor="w")
+            v = tk.StringVar(value=str(parse_int(init_rates.get(k, 0))))
+            rate_vars[k] = v
+            ttk.Entry(b, textvariable=v, width=8, justify="right",
+                      style="Num.TEntry").pack(anchor="w", pady=(3, 0))
+
+        def save():
+            name = var_name.get().strip()
+            if not name:
+                messagebox.showwarning("入力不足", "パターン名を入力してください。", parent=dlg)
+                return
+            rates = {k: str(parse_int(v.get())) for k, v in rate_vars.items()}
+            if pat:
+                db.update_pay_pattern(pid, name, rates)
+            else:
+                db.add_pay_pattern(job, name, rates)
+            self._refresh_patterns(job)
+            if self.person_tabs:
+                self._recalc_open_tabs()
+            self.notify(f"給与パターン「{name}」を保存しました。")
+            dlg.destroy()
+
+        bar = ttk.Frame(body, style="Page.TFrame")
+        bar.pack(fill="x", pady=(16, 0))
+        ttk.Button(bar, text="保存", command=save, style="Primary.TButton").pack(
+            side="left")
+        ttk.Button(bar, text="閉じる", command=dlg.destroy,
+                   style="Ghost.TButton").pack(side="left", padx=8)
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
 
     def _settings_save(self):
         d = {k: str(parse_int(v.get())) for k, v in self.set_vars.items()}

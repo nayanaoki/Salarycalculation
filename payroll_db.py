@@ -133,14 +133,15 @@ for _job, _j in jobs.JOBS.items():
     DEFAULT_SETTINGS[jkey(_job, "attend_post")] = _j["attend_post"]
     DEFAULT_SETTINGS[jkey(_job, "attend_shotei")] = _j["attend_shotei"]
 
-RECORD_COLS = ["job", "person", "period", "visits", "kotsu_count", "total_min",
-               "training_min", "body_min", "living_min", "visit_min", "units",
-               "rate_training", "rate_body", "rate_living", "rate_visit",
+RECORD_COLS = ["job", "person", "mgmt_no", "period", "visits", "kotsu_count",
+               "total_min", "training_min", "body_min", "living_min", "visit_min",
+               "units", "rate_training", "rate_body", "rate_living", "rate_visit",
                "rate_kaizen", "rate_kaizen_body", "rate_kaizen_living",
                "amt_training", "amt_body", "amt_living", "amt_visit", "amt_kaizen",
                "kotsu", "rate_shikaku", "shikaku", "other1", "other2",
-               "total_amount", "created_at"]
+               "total_amount", "confirmed", "created_at"]
 _REAL = {c for c in RECORD_COLS if c.startswith("rate_")}
+_RECORD_TEXT = {"job", "person", "mgmt_no", "period", "created_at"}
 
 # 初回起動時の取り込み結果（画面に1度だけ出す）
 LEGACY_SUMMARY = []
@@ -157,6 +158,10 @@ def _now():
 
 
 SCHEMA_VERSION = 2          # 2 = 4職種を1つの DB で持つ形（v1.4.0〜）
+
+
+def _record_col_type(col):
+    return "REAL" if col in _REAL else "TEXT" if col in _RECORD_TEXT else "INTEGER"
 
 
 def _tables(c):
@@ -220,8 +225,7 @@ def _migrate_kaigo_v13(c):
         have = _columns(c, "records")
         for col in RECORD_COLS:
             if col not in have:
-                kind = "REAL" if col in _REAL else "TEXT" if col in (
-                    "job", "person", "period", "created_at") else "INTEGER"
+                kind = _record_col_type(col)
                 c.execute(f"ALTER TABLE records ADD COLUMN {col} {kind} DEFAULT 0")
         # 交通費件数の列が無かった頃の記録は、訪問件数で数えていた
         c.execute("UPDATE records SET kotsu_count=visits WHERE kotsu_count IS NULL")
@@ -229,6 +233,32 @@ def _migrate_kaigo_v13(c):
                     "kotsu_count", "amt_kaizen", "rate_kaizen_living", "rate_kaizen_body",
                     "rate_shikaku"):
             c.execute(f"UPDATE records SET {col}=0 WHERE {col} IS NULL")
+
+
+def _ensure_columns(c):
+    """既存の DB に、あとから足りない列を補う（毎回・何度でも安全）。
+
+    v1.4.x から v1.5.0 で加わった列:
+      records.mgmt_no / records.confirmed（計算記録の確定・ID照合）
+      work_data.confirmed（労働記録の確定）
+      employees.pattern_id（従業員に割り当てる給与パターン）
+    """
+    tables = _tables(c)
+    if "records" in tables:
+        have = _columns(c, "records")
+        for col in RECORD_COLS:
+            if col not in have:
+                default = "''" if col in _RECORD_TEXT else "0"
+                c.execute(f"ALTER TABLE records ADD COLUMN {col} "
+                          f"{_record_col_type(col)} DEFAULT {default}")
+    if "work_data" in tables and "confirmed" not in _columns(c, "work_data"):
+        c.execute("ALTER TABLE work_data ADD COLUMN confirmed INTEGER DEFAULT 0")
+    if "employees" in tables:
+        emp_cols = _columns(c, "employees")
+        if "pattern_id" not in emp_cols:
+            c.execute("ALTER TABLE employees ADD COLUMN pattern_id INTEGER")
+        if "office" not in emp_cols:
+            c.execute("ALTER TABLE employees ADD COLUMN office TEXT DEFAULT ''")
 
 
 def init_db():
@@ -248,16 +278,20 @@ def init_db():
         PRIMARY KEY(job, service))""")
     c.execute("""CREATE TABLE IF NOT EXISTS employees(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        mgmt_no TEXT, name TEXT NOT NULL, job TEXT, qualification TEXT,
-        created_at TEXT)""")
+        mgmt_no TEXT, name TEXT NOT NULL, office TEXT, job TEXT, qualification TEXT,
+        pattern_id INTEGER, created_at TEXT)""")
     c.execute("""CREATE TABLE IF NOT EXISTS work_data(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         person TEXT, period TEXT, job TEXT, rows_json TEXT, kotsu_flags TEXT,
         created_at TEXT, updated_at TEXT, UNIQUE(person, period))""")
-    cols = ", ".join(f"{col} {'REAL' if col in _REAL else 'TEXT' if col in ('job', 'person', 'period', 'created_at') else 'INTEGER'}"
-                     for col in RECORD_COLS)
+    cols = ", ".join(f"{col} {_record_col_type(col)}" for col in RECORD_COLS)
     c.execute(f"CREATE TABLE IF NOT EXISTS records("
               f"id INTEGER PRIMARY KEY AUTOINCREMENT, {cols})")
+    c.execute("""CREATE TABLE IF NOT EXISTS pay_patterns(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        job TEXT NOT NULL, name TEXT NOT NULL, rates_json TEXT,
+        created_at TEXT)""")
+    _ensure_columns(c)
     for k, v in DEFAULT_SETTINGS.items():
         c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
     for job, m in DEFAULT_MAPPINGS.items():
@@ -434,16 +468,96 @@ def _to_float(v, default=0.0):
         return default
 
 
-def rates_for(job, settings=None):
-    """職種の単価 dict（calc.amounts が読む形）。"""
-    s = settings or get_settings()
-    g = lambda k: _to_float(s.get(jkey(job, k)))   # noqa: E731
+def _rates_from(job, getter):
+    """単価キー（rate_training 等）を読む関数 getter から calc 用の単価 dict を作る。"""
+    g = lambda k: _to_float(getter(k))   # noqa: E731
     if job == jobs.KAIGO:
         return {"training": g("rate_training"), "living": g("rate_living"),
                 "body": g("rate_body"), "kaizen_living": g("rate_kaizen_living"),
                 "kaizen_body": g("rate_kaizen_body")}
     return {"training": g("rate_training"), "visit": g("rate_visit"),
             "kaizen": g("rate_kaizen")}
+
+
+def rates_for(job, settings=None):
+    """職種の標準の単価 dict（calc.amounts が読む形）。"""
+    s = settings or get_settings()
+    return _rates_from(job, lambda k: s.get(jkey(job, k)))
+
+
+def pattern_rates(job, rates_dict):
+    """給与パターンの単価（rate_* の dict）→ calc 用の単価 dict。"""
+    rates_dict = rates_dict or {}
+    return _rates_from(job, lambda k: rates_dict.get(k))
+
+
+def rate_keys(job):
+    """その職種の単価キー（給与パターンで持つ項目）。"""
+    return [k for k, _label, _d in jobs.JOBS[job]["rates"]]
+
+
+def default_pattern_rates(job, settings=None):
+    """標準（その他項目設定）の単価を rate_* の dict で返す。パターン編集の初期値。"""
+    s = settings or get_settings()
+    return {k: s.get(jkey(job, k), "0") for k in rate_keys(job)}
+
+
+# ---------------------------------------------------------------- 給与パターン
+def list_pay_patterns(job=None):
+    conn = connect()
+    if job:
+        rows = conn.execute("SELECT * FROM pay_patterns WHERE job=? ORDER BY id",
+                            (job,)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM pay_patterns ORDER BY job, id").fetchall()
+    conn.close()
+    return [_pattern_row(r) for r in rows]
+
+
+def _pattern_row(r):
+    d = dict(r)
+    try:
+        d["rates"] = json.loads(d.get("rates_json") or "{}")
+    except (ValueError, TypeError):
+        d["rates"] = {}
+    return d
+
+
+def get_pay_pattern(pid):
+    if not pid:
+        return None
+    conn = connect()
+    r = conn.execute("SELECT * FROM pay_patterns WHERE id=?", (pid,)).fetchone()
+    conn.close()
+    return _pattern_row(r) if r else None
+
+
+def add_pay_pattern(job, name, rates):
+    conn = connect()
+    cur = conn.execute("INSERT INTO pay_patterns(job,name,rates_json,created_at) "
+                       "VALUES(?,?,?,?)",
+                       (job, name, json.dumps(rates, ensure_ascii=False), _now()))
+    conn.commit()
+    pid = cur.lastrowid
+    conn.close()
+    return pid
+
+
+def update_pay_pattern(pid, name, rates):
+    conn = connect()
+    conn.execute("UPDATE pay_patterns SET name=?, rates_json=? WHERE id=?",
+                 (name, json.dumps(rates, ensure_ascii=False), pid))
+    conn.commit()
+    conn.close()
+
+
+def delete_pay_pattern(pid):
+    conn = connect()
+    conn.execute("DELETE FROM pay_patterns WHERE id=?", (pid,))
+    # この給与パターンを割り当てていた従業員は標準に戻す
+    conn.execute("UPDATE employees SET pattern_id=NULL WHERE pattern_id=?", (pid,))
+    conn.commit()
+    conn.close()
 
 
 def shikaku_rate_for(job, qualification, settings=None):
@@ -506,6 +620,7 @@ def save_mapping(job, mapping):
 def save_record(rec):
     rec = dict(rec)
     rec.setdefault("created_at", _now())
+    rec.setdefault("confirmed", 0)
     conn = connect()
     conn.execute(
         f"INSERT INTO records({','.join(RECORD_COLS)}) "
@@ -538,27 +653,66 @@ def delete_record(rid):
     conn.close()
 
 
-# ---------------------------------------------------------------- 従業員
-def list_employees():
+def set_record_confirmed(rid, confirmed):
     conn = connect()
-    rows = conn.execute("SELECT id,mgmt_no,name,job,qualification FROM employees "
-                        "ORDER BY mgmt_no, id").fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
-
-
-def add_employee(mgmt_no, name, job, qualification):
-    conn = connect()
-    conn.execute("INSERT INTO employees(mgmt_no,name,job,qualification,created_at) "
-                 "VALUES(?,?,?,?,?)", (mgmt_no, name, job, qualification, _now()))
+    conn.execute("UPDATE records SET confirmed=? WHERE id=?",
+                 (1 if confirmed else 0, rid))
     conn.commit()
     conn.close()
 
 
-def update_employee(eid, mgmt_no, name, job, qualification):
+def duplicate_records(period, person, mgmt_no=None):
+    """同じ対象月で、氏名（空白無視）か管理番号が一致する計算記録を返す。
+
+    二重計算の警告（既に計算済み／確定済み）に使う。
+    """
+    key = _name_key(person)
+    mk = (mgmt_no or "").strip()
     conn = connect()
-    conn.execute("UPDATE employees SET mgmt_no=?, name=?, job=?, qualification=? "
-                 "WHERE id=?", (mgmt_no, name, job, qualification, eid))
+    rows = conn.execute("SELECT * FROM records WHERE period=?", (period,)).fetchall()
+    conn.close()
+    out = []
+    for r in rows:
+        r = dict(r)
+        if _name_key(r.get("person")) == key or (
+                mk and (r.get("mgmt_no") or "").strip() == mk):
+            out.append(r)
+    return out
+
+
+# ---------------------------------------------------------------- 従業員
+def list_employees():
+    conn = connect()
+    rows = conn.execute("SELECT id,mgmt_no,name,office,job,qualification,pattern_id "
+                        "FROM employees ORDER BY office, mgmt_no, id").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def list_offices():
+    """登録されている所属の一覧（空は除く・名前順）。"""
+    seen = []
+    for e in list_employees():
+        o = (e.get("office") or "").strip()
+        if o and o not in seen:
+            seen.append(o)
+    return sorted(seen)
+
+
+def add_employee(mgmt_no, name, job, qualification, pattern_id=None, office=""):
+    conn = connect()
+    conn.execute("INSERT INTO employees(mgmt_no,name,office,job,qualification,"
+                 "pattern_id,created_at) VALUES(?,?,?,?,?,?,?)",
+                 (mgmt_no, name, office, job, qualification, pattern_id, _now()))
+    conn.commit()
+    conn.close()
+
+
+def update_employee(eid, mgmt_no, name, job, qualification, pattern_id=None, office=""):
+    conn = connect()
+    conn.execute("UPDATE employees SET mgmt_no=?, name=?, office=?, job=?, "
+                 "qualification=?, pattern_id=? WHERE id=?",
+                 (mgmt_no, name, office, job, qualification, pattern_id, eid))
     conn.commit()
     conn.close()
 
@@ -593,9 +747,10 @@ def save_work_data(person, period, rows, job=None):
     now = _now()
     conn = connect()
     conn.execute(
-        "INSERT INTO work_data(person,period,job,rows_json,created_at,updated_at) "
-        "VALUES(?,?,?,?,?,?) ON CONFLICT(person,period) DO UPDATE SET "
-        "job=excluded.job, rows_json=excluded.rows_json, updated_at=excluded.updated_at",
+        "INSERT INTO work_data(person,period,job,rows_json,confirmed,created_at,updated_at) "
+        "VALUES(?,?,?,?,0,?,?) ON CONFLICT(person,period) DO UPDATE SET "
+        "job=excluded.job, rows_json=excluded.rows_json, confirmed=0, "
+        "updated_at=excluded.updated_at",
         (person, period, job, payload, now, now))
     conn.commit()
     conn.close()
@@ -623,7 +778,7 @@ def _row_to_work_data(r):
     return d
 
 
-_WD_COLS = "id,person,period,job,rows_json,kotsu_flags,updated_at"
+_WD_COLS = "id,person,period,job,rows_json,kotsu_flags,confirmed,updated_at"
 
 
 def list_work_data():
@@ -659,6 +814,14 @@ def save_kotsu_flags(person, period, flags):
     conn = connect()
     conn.execute("UPDATE work_data SET kotsu_flags=? WHERE person=? AND period=?",
                  (json.dumps(flags, ensure_ascii=False), person, period))
+    conn.commit()
+    conn.close()
+
+
+def set_work_data_confirmed(wid, confirmed):
+    conn = connect()
+    conn.execute("UPDATE work_data SET confirmed=? WHERE id=?",
+                 (1 if confirmed else 0, wid))
     conn.commit()
     conn.close()
 
