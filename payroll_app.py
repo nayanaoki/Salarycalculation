@@ -884,18 +884,28 @@ class App(tk.Tk):
         """1人分を職種を決めて計算し、結果タブを作る（同名のタブは作り直す）。
 
         out_of_month: この人の実績のうち、指定月以外で計算から除いた件数。
+        労働記録が「確定済み」なら、新しく読み込んだ実績では上書きせず、確定済みの
+        記録で計算する（確定を取り消すまで保護する）。戻り: (job, res, locked)。
         """
         period = self.var_period.get()
+        slot = db.get_work_data_slot(person, period)
+        locked = bool(slot and slot.get("confirmed"))
+        if locked:
+            # 確定済み: 新データは取り込まず、保存済みの確定データで計算する
+            rows = [tuple(r) for r in slot["rows"]]
+            saved_job = slot.get("job") or saved_job
+            out_of_month = 0
         job, why, note = self._resolve_job(person, rows, saved_job)
-        db.save_work_data(person, period, rows, job)
+        if not locked:
+            db.save_work_data(person, period, rows, job)
         flags = db.get_kotsu_flags(person, period)
         res = self._calc(job, rows, flags)
         index = self._remove_person_tab(person)
         self._add_person_tab(person, job, why, note, res, rows=rows, index=index,
-                             out_of_month=out_of_month)
+                             out_of_month=out_of_month, locked=locked)
         if select:
             self.calc_nb.select(self.person_tabs[person]["frame"])
-        return job, res
+        return job, res, locked
 
     def calculate(self):
         if not self.sources:
@@ -905,8 +915,14 @@ class App(tk.Tk):
         period = self.var_period.get()
         year, month = self._period_ym()
 
-        errors, dropped_total, empty, unknown = [], 0, [], []
+        errors, dropped_total, empty, unknown, locked = [], 0, [], [], []
         for person, all_rows in self.sources:
+            # 確定済みの労働記録は、新しく読み込んだ実績では上書きしない
+            slot = db.get_work_data_slot(person, period)
+            if slot and slot.get("confirmed"):
+                self._compute_person(person, all_rows)   # 内部で確定データを使う
+                locked.append(person)
+                continue
             rows, dropped = calc.filter_month(all_rows, year, month)
             dropped_total += dropped
             if not rows:
@@ -914,7 +930,7 @@ class App(tk.Tk):
                 continue
             # 対象月の生データを保存(氏名+対象月で上書き)。
             # 交通費あり/なしの手動設定は保持されるので、それを反映して計算する。
-            job, res = self._compute_person(person, rows, out_of_month=dropped)
+            job, res, _lk = self._compute_person(person, rows, out_of_month=dropped)
             if job is None:
                 unknown.append(person)
             elif res["errors"]:
@@ -922,12 +938,15 @@ class App(tk.Tk):
                               f"{', '.join(sorted(set(res['errors'])))}")
         self._refresh_workdata()
         self._sync_calc_empty()
-        self._report(period, errors, dropped_total, empty, unknown)
+        self._report(period, errors, dropped_total, empty, unknown, locked)
 
-    def _report(self, period, errors, dropped_total=0, empty=(), unknown=()):
+    def _report(self, period, errors, dropped_total=0, empty=(), unknown=(), locked=()):
         extra = ""
         if dropped_total:
             extra += f"　指定月以外の勤務実績 {dropped_total} 件がありますが、計算していません。"
+        if locked:
+            extra += (f"　{'、'.join(locked)} は確定済みのため、新しく読み込んだ実績は"
+                      "反映していません（反映するには労働記録タブで確定を取り消してください）。")
         if empty:
             extra += f"　{'、'.join(empty)} は {period} の実績がありません。"
         if unknown:
@@ -943,7 +962,7 @@ class App(tk.Tk):
             self.notify(
                 f"{period} の計算が終わりました（{len(self.person_tabs)}名）。{extra}"
                 "資格手当・その他を入力してから記録保存・PDF出力できます。",
-                "warn" if empty else "ok")
+                "warn" if (empty or locked) else "ok")
 
     def _recalc_open_tabs(self):
         """開いている結果タブを、いまの登録・設定で計算し直す（入力中の手当は初期化）。"""
@@ -957,7 +976,7 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------ 人ごとの結果
     def _add_person_tab(self, person, job, why, note, res, rows=None, index=None,
-                        out_of_month=0):
+                        out_of_month=0, locked=False):
         frame = ttk.Frame(self.calc_nb, padding=(0, 14, 0, 0), style="Page.TFrame")
         title = f"  {person}（{jobs.label(job)}）  "
         if index is None or index >= len(self.calc_nb.tabs()):
@@ -969,7 +988,8 @@ class App(tk.Tk):
         kotsu_unit = parse_int(self.var_kotsu.get())
         st = {"person": person, "job": job, "res": res, "rates": rates,
               "kotsu_unit": kotsu_unit, "rows": rows, "frame": frame,
-              "pattern": pattern_name, "out_of_month": out_of_month}
+              "pattern": pattern_name, "out_of_month": out_of_month,
+              "locked": locked}
         self.person_tabs[person] = st
 
         # 従業員登録から資格を照合し、資格手当(円/時)の初期値を決める
@@ -1015,6 +1035,14 @@ class App(tk.Tk):
             return
 
         unit = jobs.unit_min(job)
+
+        # 確定済みの労働記録は、新しく読み込んだ実績で上書きしていないことを明示する
+        if locked:
+            ttk.Label(
+                frame,
+                text="この労働記録は確定済みです。新しく読み込んだ実績は反映していません"
+                     "（反映するには労働記録タブで確定を取り消してください）。",
+                style="PageAlert.TLabel").pack(anchor="w", pady=(0, 10))
 
         # 指定月以外の実績があれば、計算していないことを結果の先頭で明示する
         if out_of_month:
@@ -1191,7 +1219,8 @@ class App(tk.Tk):
                                qual, office=emp.get("office") or "")
             self._refresh_employees()
         self.job_override[person] = job
-        _job, res = self._compute_person(person, st["rows"], saved_job=job, select=True)
+        _job, res, _lk = self._compute_person(person, st["rows"], saved_job=job,
+                                              select=True)
         self._refresh_workdata()
         msg = f"{person} を{jobs.label(job)}として計算し直しました。"
         if res["errors"]:
@@ -1406,7 +1435,8 @@ class App(tk.Tk):
             chosen = jobs.from_label(var_job.get())
             if chosen:
                 self.job_override[name] = chosen
-            job, res = self._compute_person(name, rows, saved_job=chosen, select=True)
+            job, res, _lk = self._compute_person(name, rows, saved_job=chosen,
+                                                 select=True)
             self._refresh_workdata()
             msg = f"{name} を{jobs.label(job)}として追加しました（{res['visits']}件）。"
             kind = "ok"

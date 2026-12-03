@@ -746,11 +746,11 @@ def save_work_data(person, period, rows, job=None):
     payload = json.dumps(norm, ensure_ascii=False)
     now = _now()
     conn = connect()
+    # 確定フラグは据え置く（確定済みの労働記録は呼び出し側で上書きしない）
     conn.execute(
         "INSERT INTO work_data(person,period,job,rows_json,confirmed,created_at,updated_at) "
         "VALUES(?,?,?,?,0,?,?) ON CONFLICT(person,period) DO UPDATE SET "
-        "job=excluded.job, rows_json=excluded.rows_json, confirmed=0, "
-        "updated_at=excluded.updated_at",
+        "job=excluded.job, rows_json=excluded.rows_json, updated_at=excluded.updated_at",
         (person, period, job, payload, now, now))
     conn.commit()
     conn.close()
@@ -792,6 +792,15 @@ def list_work_data():
 def get_work_data(wid):
     conn = connect()
     r = conn.execute(f"SELECT {_WD_COLS} FROM work_data WHERE id=?", (wid,)).fetchone()
+    conn.close()
+    return _row_to_work_data(r) if r else None
+
+
+def get_work_data_slot(person, period):
+    """氏名＋対象月の労働記録を1件取得（rows/job/confirmed を含む）。無ければ None。"""
+    conn = connect()
+    r = conn.execute(f"SELECT {_WD_COLS} FROM work_data WHERE person=? AND period=?",
+                     (person, period)).fetchone()
     conn.close()
     return _row_to_work_data(r) if r else None
 
